@@ -16,6 +16,24 @@ target
 # rustc will dump stack traces when hitting an internal compiler error to PWD
 rustc-ice-*.txt
 
+# Node.js and Vite
+node_modules/
+dist/
+npm-debug.log*
+
+# Local configuration and databases
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite*
+
+# IDE and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

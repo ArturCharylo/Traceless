@@ -1,0 +1,28 @@
+.chat-panel {
+  width: min(100%, 32rem);
+  padding: 2rem;
+  border: 1px solid #2b3946;
+  border-radius: 1rem;
+  background: var(--surface);
+}
+
+.chat-panel h1 {
+  margin-top: 0;
+}
+
+.chat-panel p {
+  color: var(--muted);
+}
+
+.connection-button {
+  padding: 0.7rem 1rem;
+  border: 0;
+  border-radius: 0.5rem;
+  color: #102019;
+  background: var(--accent);
+  cursor: pointer;
+}
+
+.connection-status {
+  min-height: 1.5em;
+}
