@@ -19,6 +19,7 @@ rustc-ice-*.txt
 # Node.js and Vite
 node_modules/
 dist/
+desktop-client/src-tauri/gen/
 npm-debug.log*
 
 # Local configuration and databases
