@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
-aes-gcm = "=0.10.3"
+aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
 bincode = "=1.3.3"
 ed25519-dalek = { version = "=2.2.0", features = ["rand_core", "zeroize"] }
 hkdf = "=0.12.4"
@@ -21,5 +21,5 @@ tracing = "=0.1.41"
 tracing-subscriber = { version = "=0.3.20", features = ["fmt"] }
 x25519-dalek = { version = "=2.0.1", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "=1.8.2", features = ["derive"] }
-tauri = "=2.9.5"
-tauri-build = "=2.5.5"
+tauri = "=2.13.0"
+tauri-build = "=2.8.0"
