@@ -1,0 +1,16 @@
+[package]
+name = "shared-protocol"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aes-gcm.workspace = true
+bincode.workspace = true
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true

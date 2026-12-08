@@ -1,0 +1,12 @@
+[package]
+name = "traceless-desktop"
+version = "0.1.0"
+description = "Traceless desktop messaging client"
+edition = "2021"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+shared-protocol = { path = "../../shared-protocol" }
+tauri.workspace = true
