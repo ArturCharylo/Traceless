@@ -77,11 +77,11 @@ pub struct DecryptedMessage {
 
 /// Derives a deterministic 32-byte relay mailbox identifier from an Ed25519 public key.
 pub fn derive_mailbox_id(identity_pub: &[u8; 32]) -> [u8; 32] {
-    // TODO:
-    // 1. Create a `Sha256::new()` hasher.
-    // 2. Feed `MAILBOX_DOMAIN` and `identity_pub`.
-    // 3. Finalize and convert into `[u8; 32]`.
-    todo!()
+    let mut hasher = Sha256::new();
+    hasher.update(MAILBOX_DOMAIN);
+    hasher.update(identity_pub);
+    let result = hasher.finalize(); 
+    result.into()
 }
 
 /// Builds the canonical byte transcript signed by Ed25519.
@@ -91,14 +91,13 @@ fn build_signature_transcript(
     timestamp: u64,
     plaintext: &[u8],
 ) -> Vec<u8> {
-    // TODO:
-    // Concatenate:
-    // - SIGNATURE_DOMAIN
-    // - recipient_mailbox_id (32 bytes)
-    // - timestamp.to_be_bytes() (8 bytes)
-    // - (plaintext.len() as u64).to_be_bytes() (8 bytes)
-    // - plaintext
-    todo!()
+    let mut transcript = Vec::new();
+    transcript.extend_from_slice(SIGNATURE_DOMAIN);
+    transcript.extend_from_slice(recipient_mailbox_id);
+    transcript.extend_from_slice(&timestamp.to_be_bytes());
+    transcript.extend_from_slice(&((plaintext.len() as u64).to_be_bytes()));
+    transcript.extend_from_slice(plaintext);
+    transcript
 }
 
 /// Derives a 32-byte AES-256-GCM key using HKDF-SHA256 bound to both X25519 public keys.
@@ -107,35 +106,43 @@ fn derive_message_key(
     ephemeral_pub: &[u8; 32],
     recipient_prekey_pub: &[u8; 32],
 ) -> Result<Zeroizing<[u8; 32]>, ProtocolError> {
-    // TODO:
-    // 1. Initialize `Hkdf::<Sha256>::new(None, shared_secret)`.
-    // 2. Build `info`: KDF_INFO_PREFIX || ephemeral_pub || recipient_prekey_pub.
-    // 3. Allocate `let mut key = Zeroizing::new([0u8; 32]);`.
-    // 4. Call `hk.expand(&info, key.as_mut()).map_err(|_| ProtocolError::KeyDerivation)?`.
-    // 5. Return `Ok(key)`.
-    todo!()
+    let hk = Hkdf::<Sha256>::new(None, shared_secret);
+    let mut info = Vec::new();
+    info.extend_from_slice(KDF_INFO_PREFIX);
+    info.extend_from_slice(ephemeral_pub);
+    info.extend_from_slice(recipient_prekey_pub);
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, key.as_mut())
+        .map_err(|_| ProtocolError::KeyDerivation)?;
+    Ok(key)
 }
 
 /// Frames and pads serialized payload bytes to a multiple of `PADDING_BLOCK_SIZE`.
 /// Layout: `[len: u32 BE][data][random padding bytes]`.
 pub fn pad_payload(data: &[u8]) -> Result<Vec<u8>, ProtocolError> {
-    // TODO:
-    // 1. Reject if `data.len() > MAX_PAYLOAD_SIZE` with `ProtocolError::PayloadTooLarge`.
-    // 2. Compute `total = 4 + data.len()`.
-    // 3. Compute `padded_len = total.div_ceil(PADDING_BLOCK_SIZE).max(1) * PADDING_BLOCK_SIZE`.
-    // 4. Write `(data.len() as u32).to_be_bytes()`, then `data`.
-    // 5. Resize buffer to `padded_len` and fill the trailing slice using `OsRng.fill_bytes(...)`.
-    todo!()
+    if data.len() > MAX_PAYLOAD_SIZE {
+        return Err(ProtocolError::PayloadTooLarge);
+    }
+    let total = 4 + data.len();
+    let padded_len = total.div_ceil(PADDING_BLOCK_SIZE).max(1) * PADDING_BLOCK_SIZE;
+    let mut result = Vec::with_capacity(padded_len);
+    result.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    result.extend_from_slice(data);
+    result.resize(padded_len, 0);
+    OsRng.fill_bytes(&mut result[4 + data.len()..]);
+    Ok(result)
 }
 
 /// Validates framing and strips random padding, returning a slice of the original serialized bytes.
 pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], ProtocolError> {
-    // TODO:
-    // 1. Validate `padded.len() >= 4` and `padded.len() % PADDING_BLOCK_SIZE == 0`.
-    // 2. Parse the first 4 bytes as `u32::from_be_bytes(...) as usize`.
-    // 3. Validate `len <= MAX_PAYLOAD_SIZE` and `4 + len <= padded.len()`.
-    // 4. Return `Ok(&padded[4..4 + len])` (or `Err(ProtocolError::InvalidPadding)` on any check failure).
-    todo!()
+    if padded.len() < 4 || padded.len() % PADDING_BLOCK_SIZE != 0 {
+        return Err(ProtocolError::InvalidPadding);
+    }
+    let len = u32::from_be_bytes(padded[..4].try_into().unwrap()) as usize;
+    if len > MAX_PAYLOAD_SIZE || 4 + len > padded.len() {
+        return Err(ProtocolError::InvalidPadding);
+    }
+    Ok(&padded[4..4 + len])
 }
 
 /// Encrypts and signs a message into a Sealed Sender `OuterEnvelope`.
