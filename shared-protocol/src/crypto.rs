@@ -80,7 +80,7 @@ pub fn derive_mailbox_id(identity_pub: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(MAILBOX_DOMAIN);
     hasher.update(identity_pub);
-    let result = hasher.finalize(); 
+    let result = hasher.finalize();
     result.into()
 }
 
@@ -95,7 +95,7 @@ fn build_signature_transcript(
     transcript.extend_from_slice(SIGNATURE_DOMAIN);
     transcript.extend_from_slice(recipient_mailbox_id);
     transcript.extend_from_slice(&timestamp.to_be_bytes());
-    transcript.extend_from_slice(&((plaintext.len() as u64).to_be_bytes()));
+    transcript.extend_from_slice(&(plaintext.len() as u64).to_be_bytes());
     transcript.extend_from_slice(plaintext);
     transcript
 }
@@ -135,10 +135,13 @@ pub fn pad_payload(data: &[u8]) -> Result<Vec<u8>, ProtocolError> {
 
 /// Validates framing and strips random padding, returning a slice of the original serialized bytes.
 pub fn unpad_payload(padded: &[u8]) -> Result<&[u8], ProtocolError> {
-    if padded.len() < 4 || padded.len() % PADDING_BLOCK_SIZE != 0 {
+    if padded.len() < 4 || !padded.len().is_multiple_of(PADDING_BLOCK_SIZE) {
         return Err(ProtocolError::InvalidPadding);
     }
-    let len = u32::from_be_bytes(padded[..4].try_into().unwrap()) as usize;
+    let len_bytes: [u8; 4] = padded[..4]
+        .try_into()
+        .map_err(|_| ProtocolError::InvalidPadding)?;
+    let len = u32::from_be_bytes(len_bytes) as usize;
     if len > MAX_PAYLOAD_SIZE || 4 + len > padded.len() {
         return Err(ProtocolError::InvalidPadding);
     }
@@ -153,19 +156,66 @@ pub fn seal_message(
     timestamp: u64,
     plaintext: &[u8],
 ) -> Result<OuterEnvelope, ProtocolError> {
-    // TODO:
-    // 1. Compute `recipient_mailbox_id = derive_mailbox_id(recipient_identity_pub)`.
-    // 2. Build transcript via `build_signature_transcript` and sign with `sender_identity.signing_key.sign(...)`.
-    // 3. Construct `InnerPayload` and serialize it with `bincode` (map error to `ProtocolError::Serialization`).
-    // 4. Pad the serialized bytes using `pad_payload` (wrap in `Zeroizing::new(...)` so plaintext bytes are wiped on drop).
-    // 5. Generate `ephemeral_secret = EphemeralSecret::random_from_rng(OsRng)` and its `ephemeral_pub`.
-    // 6. Compute `shared_secret = ephemeral_secret.diffie_hellman(&X25519PublicKey::from(*recipient_prekey_pub))`.
-    // 7. Derive AES key via `derive_message_key(shared_secret.as_bytes(), &ephemeral_pub, recipient_prekey_pub)?`.
-    // 8. Generate a random 12-byte nonce using `OsRng.fill_bytes(&mut nonce_bytes)`.
-    // 9. Build an `OuterEnvelope` (initially with empty `ciphertext`) to compute `aad = envelope.aad_bytes()`.
-    // 10. Encrypt using `Aes256Gcm::new_from_slice(key.as_ref())` with `Payload { msg: &padded, aad: &aad }`.
-    // 11. Put resulting `ciphertext` into `envelope` and return `Ok(envelope)`.
-    todo!()
+    let recipient_mailbox_id = derive_mailbox_id(recipient_identity_pub);
+    let transcript = Zeroizing::new(build_signature_transcript(
+        &recipient_mailbox_id,
+        timestamp,
+        plaintext,
+    ));
+    let signature = sender_identity.signing_key.sign(&transcript);
+
+    let inner_payload = InnerPayload {
+        sender_identity_pub: sender_identity.public_key_bytes(),
+        timestamp,
+        plaintext: plaintext.to_vec(),
+        signature: signature.to_bytes(),
+    };
+
+    let inner_payload_bytes = Zeroizing::new(
+        bincode::serialize(&inner_payload)
+            .map_err(|e| ProtocolError::Serialization(e.to_string()))?,
+    );
+    let padded = Zeroizing::new(pad_payload(&inner_payload_bytes)?);
+
+    let ephemeral_secret = EphemeralSecret::random_from_rng(OsRng);
+    let ephemeral_pub = X25519PublicKey::from(&ephemeral_secret).to_bytes();
+    let shared_secret =
+        ephemeral_secret.diffie_hellman(&X25519PublicKey::from(*recipient_prekey_pub));
+    if !shared_secret.was_contributory() {
+        return Err(ProtocolError::InvalidKey);
+    }
+    let key = derive_message_key(
+        shared_secret.as_bytes(),
+        &ephemeral_pub,
+        recipient_prekey_pub,
+    )?;
+
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+
+    let mut envelope = OuterEnvelope {
+        version: PROTOCOL_VERSION,
+        recipient_mailbox_id,
+        sender_ephemeral_public_key: ephemeral_pub,
+        nonce: nonce_bytes,
+        ciphertext: Vec::new(),
+    };
+
+    let aad = envelope.aad_bytes();
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| ProtocolError::InvalidKey)?;
+    let nonce = Nonce::from(nonce_bytes);
+
+    envelope.ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: padded.as_slice(),
+                aad: &aad,
+            },
+        )
+        .map_err(|_| ProtocolError::Encryption)?;
+
+    Ok(envelope)
 }
 
 /// Decrypts an `OuterEnvelope`, strips padding, and strictly verifies the sender's Ed25519 signature.
@@ -174,19 +224,65 @@ pub fn open_message(
     recipient_prekey: &PreKeyPair,
     envelope: &OuterEnvelope,
 ) -> Result<DecryptedMessage, ProtocolError> {
-    // TODO:
-    // 1. Verify `envelope.version == PROTOCOL_VERSION`, else `UnsupportedVersion`.
-    // 2. Verify `envelope.recipient_mailbox_id == recipient_identity.mailbox_id()`, else `Decryption`.
-    // 3. Compute `shared_secret = recipient_prekey.secret.diffie_hellman(&X25519PublicKey::from(envelope.ephemeral_public_key))`.
-    // 4. Derive AES key using `derive_message_key(shared_secret.as_bytes(), &envelope.ephemeral_public_key, &recipient_prekey.public_key_bytes())?`.
-    // 5. Decrypt `envelope.ciphertext` using `Nonce::from(envelope.nonce)` and `aad = envelope.aad_bytes()`.
-    //    Wrap decrypted bytes in `Zeroizing::new(...)`.
-    // 6. Strip padding via `unpad_payload`.
-    // 7. Deserialize `InnerPayload` via `bincode`.
-    // 8. Reconstruct `VerifyingKey::from_bytes(&inner.sender_identity_pub)` (map error to `InvalidKey`).
-    // 9. Build transcript with `recipient_identity.mailbox_id()`, `inner.timestamp`, `&inner.plaintext`.
-    // 10. Call `verifying_key.verify_strict(&transcript, &Signature::from_bytes(&inner.signature))`
-    //     and map failure to `ProtocolError::InvalidSignature`.
-    // 11. Return `Ok(DecryptedMessage { ... })`.
-    todo!()
+    if envelope.version != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion(envelope.version));
+    }
+
+    let expected_mailbox_id = recipient_identity.mailbox_id();
+    if envelope.recipient_mailbox_id != expected_mailbox_id {
+        return Err(ProtocolError::Decryption);
+    }
+
+    let shared_secret = recipient_prekey
+        .secret
+        .diffie_hellman(&X25519PublicKey::from(envelope.sender_ephemeral_public_key));
+    if !shared_secret.was_contributory() {
+        return Err(ProtocolError::InvalidKey);
+    }
+
+    let key = derive_message_key(
+        shared_secret.as_bytes(),
+        &envelope.sender_ephemeral_public_key,
+        &recipient_prekey.public_key_bytes(),
+    )?;
+
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| ProtocolError::InvalidKey)?;
+    let nonce = Nonce::from(envelope.nonce);
+    let aad = envelope.aad_bytes();
+
+    // Wrap decrypted bytes in Zeroizing so plaintext is wiped from RAM on drop
+    let decrypted_padded = Zeroizing::new(
+        cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: envelope.ciphertext.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| ProtocolError::Decryption)?,
+    );
+
+    let unpadded = unpad_payload(&decrypted_padded)?;
+    let mut inner: InnerPayload =
+        bincode::deserialize(unpadded).map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+
+    let verifying_key = VerifyingKey::from_bytes(&inner.sender_identity_pub)
+        .map_err(|_| ProtocolError::InvalidKey)?;
+    let transcript = Zeroizing::new(build_signature_transcript(
+        &expected_mailbox_id,
+        inner.timestamp,
+        &inner.plaintext,
+    ));
+    let signature = Signature::from_bytes(&inner.signature);
+
+    verifying_key
+        .verify_strict(&transcript, &signature)
+        .map_err(|_| ProtocolError::InvalidSignature)?;
+
+    Ok(DecryptedMessage {
+        sender_identity_pub: inner.sender_identity_pub,
+        timestamp: inner.timestamp,
+        plaintext: std::mem::take(&mut inner.plaintext),
+    })
 }
