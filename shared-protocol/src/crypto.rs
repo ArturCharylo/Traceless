@@ -286,3 +286,304 @@ pub fn open_message(
         plaintext: std::mem::take(&mut inner.plaintext),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GCM_TAG_LEN: usize = 16;
+
+    /// Helper that builds a validly encrypted OuterEnvelope from an arbitrary InnerPayload.
+    /// Useful for testing signature and padding checks past the AES-GCM authentication layer.
+    fn encrypt_raw_inner(
+        recipient_identity_pub: &[u8; 32],
+        recipient_prekey_pub: &[u8; 32],
+        inner: &InnerPayload,
+    ) -> OuterEnvelope {
+        let recipient_mailbox_id = derive_mailbox_id(recipient_identity_pub);
+        let serialized = bincode::serialize(inner).expect("serialization should succeed");
+        let padded = pad_payload(&serialized).expect("padding should succeed");
+
+        let ephemeral_secret = EphemeralSecret::random_from_rng(OsRng);
+        let ephemeral_pub = X25519PublicKey::from(&ephemeral_secret).to_bytes();
+        let shared_secret =
+            ephemeral_secret.diffie_hellman(&X25519PublicKey::from(*recipient_prekey_pub));
+        let key = derive_message_key(
+            shared_secret.as_bytes(),
+            &ephemeral_pub,
+            recipient_prekey_pub,
+        )
+        .expect("key derivation should succeed");
+
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+
+        let mut envelope = OuterEnvelope {
+            version: PROTOCOL_VERSION,
+            recipient_mailbox_id,
+            sender_ephemeral_public_key: ephemeral_pub,
+            nonce: nonce_bytes,
+            ciphertext: Vec::new(),
+        };
+
+        let aad = envelope.aad_bytes();
+        let cipher = Aes256Gcm::new_from_slice(key.as_ref()).expect("valid AES key");
+        envelope.ciphertext = cipher
+            .encrypt(
+                &Nonce::from(nonce_bytes),
+                Payload {
+                    msg: padded.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .expect("encryption should succeed");
+
+        envelope
+    }
+
+    #[test]
+    fn seal_and_open_round_trip() {
+        let alice_id = IdentityKeyPair::generate();
+        let bob_id = IdentityKeyPair::generate();
+        let bob_prekey = PreKeyPair::generate();
+
+        let timestamp = 1_765_900_000;
+        let message = b"Hello Bob, this is a sealed message.";
+
+        let envelope = seal_message(
+            &alice_id,
+            &bob_id.public_key_bytes(),
+            &bob_prekey.public_key_bytes(),
+            timestamp,
+            message,
+        )
+        .expect("sealing should succeed");
+
+        let decrypted =
+            open_message(&bob_id, &bob_prekey, &envelope).expect("opening should succeed");
+
+        assert_eq!(decrypted.sender_identity_pub, alice_id.public_key_bytes());
+        assert_eq!(decrypted.timestamp, timestamp);
+        assert_eq!(decrypted.plaintext, message);
+    }
+
+    #[test]
+    fn ciphertext_is_padded_to_fixed_blocks() {
+        let alice_id = IdentityKeyPair::generate();
+        let bob_id = IdentityKeyPair::generate();
+        let bob_prekey = PreKeyPair::generate();
+        let timestamp = 1_765_900_000;
+
+        let short = seal_message(
+            &alice_id,
+            &bob_id.public_key_bytes(),
+            &bob_prekey.public_key_bytes(),
+            timestamp,
+            b"hi",
+        )
+        .expect("sealing short message should succeed");
+
+        let medium_msg = vec![b'a'; 500];
+        let medium = seal_message(
+            &alice_id,
+            &bob_id.public_key_bytes(),
+            &bob_prekey.public_key_bytes(),
+            timestamp,
+            &medium_msg,
+        )
+        .expect("sealing medium message should succeed");
+
+        let large_msg = vec![b'b'; 1200];
+        let large = seal_message(
+            &alice_id,
+            &bob_id.public_key_bytes(),
+            &bob_prekey.public_key_bytes(),
+            timestamp,
+            &large_msg,
+        )
+        .expect("sealing large message should succeed");
+
+        assert_eq!(short.ciphertext.len(), PADDING_BLOCK_SIZE + GCM_TAG_LEN);
+        assert_eq!(medium.ciphertext.len(), PADDING_BLOCK_SIZE + GCM_TAG_LEN);
+        assert_eq!(large.ciphertext.len(), 2 * PADDING_BLOCK_SIZE + GCM_TAG_LEN);
+    }
+
+    #[test]
+    fn tampered_ciphertext_fails_decryption() {
+        let alice_id = IdentityKeyPair::generate();
+        let bob_id = IdentityKeyPair::generate();
+        let bob_prekey = PreKeyPair::generate();
+
+        let mut envelope = seal_message(
+            &alice_id,
+            &bob_id.public_key_bytes(),
+            &bob_prekey.public_key_bytes(),
+            1_765_900_000,
+            b"Confidential payload",
+        )
+        .expect("sealing should succeed");
+
+        envelope.ciphertext[0] ^= 0x01;
+
+        assert_eq!(
+            open_message(&bob_id, &bob_prekey, &envelope),
+            Err(ProtocolError::Decryption)
+        );
+    }
+
+    #[test]
+    fn tampered_header_and_version_fail() {
+        let alice_id = IdentityKeyPair::generate();
+        let bob_id = IdentityKeyPair::generate();
+        let bob_prekey = PreKeyPair::generate();
+
+        let envelope = seal_message(
+            &alice_id,
+            &bob_id.public_key_bytes(),
+            &bob_prekey.public_key_bytes(),
+            1_765_900_000,
+            b"Header-authenticated message",
+        )
+        .expect("sealing should succeed");
+
+        let mut bad_version = envelope.clone();
+        bad_version.version = 99;
+        assert_eq!(
+            open_message(&bob_id, &bob_prekey, &bad_version),
+            Err(ProtocolError::UnsupportedVersion(99))
+        );
+
+        let mut bad_mailbox = envelope.clone();
+        bad_mailbox.recipient_mailbox_id[0] ^= 0x01;
+        assert_eq!(
+            open_message(&bob_id, &bob_prekey, &bad_mailbox),
+            Err(ProtocolError::Decryption)
+        );
+
+        let mut bad_ephemeral = envelope.clone();
+        bad_ephemeral.sender_ephemeral_public_key[0] ^= 0x01;
+        assert_eq!(
+            open_message(&bob_id, &bob_prekey, &bad_ephemeral),
+            Err(ProtocolError::Decryption)
+        );
+    }
+
+    #[test]
+    fn wrong_recipient_prekey_fails() {
+        let alice_id = IdentityKeyPair::generate();
+        let bob_id = IdentityKeyPair::generate();
+        let bob_prekey = PreKeyPair::generate();
+        let wrong_prekey = PreKeyPair::generate();
+
+        let envelope = seal_message(
+            &alice_id,
+            &bob_id.public_key_bytes(),
+            &bob_prekey.public_key_bytes(),
+            1_765_900_000,
+            b"Wrong prekey test",
+        )
+        .expect("sealing should succeed");
+
+        assert_eq!(
+            open_message(&bob_id, &wrong_prekey, &envelope),
+            Err(ProtocolError::Decryption)
+        );
+    }
+
+    #[test]
+    fn low_order_x25519_public_key_is_rejected() {
+        let alice_id = IdentityKeyPair::generate();
+        let bob_id = IdentityKeyPair::generate();
+        let bob_prekey = PreKeyPair::generate();
+
+        let seal_result = seal_message(
+            &alice_id,
+            &bob_id.public_key_bytes(),
+            &[0u8; 32],
+            1_765_900_000,
+            b"Low order key test",
+        );
+        assert_eq!(seal_result, Err(ProtocolError::InvalidKey));
+
+        let mut envelope = seal_message(
+            &alice_id,
+            &bob_id.public_key_bytes(),
+            &bob_prekey.public_key_bytes(),
+            1_765_900_000,
+            b"Low order key test",
+        )
+        .expect("sealing should succeed");
+        envelope.sender_ephemeral_public_key = [0u8; 32];
+
+        assert_eq!(
+            open_message(&bob_id, &bob_prekey, &envelope),
+            Err(ProtocolError::InvalidKey)
+        );
+    }
+
+    #[test]
+    fn surreptitious_forwarding_and_forged_signature_fail() {
+        let alice_id = IdentityKeyPair::generate();
+        let bob_id = IdentityKeyPair::generate();
+        let bob_prekey = PreKeyPair::generate();
+        let charlie_id = IdentityKeyPair::generate();
+        let charlie_prekey = PreKeyPair::generate();
+
+        let timestamp = 1_765_900_000;
+        let plaintext = b"Intended for Bob only";
+        let transcript = build_signature_transcript(&bob_id.mailbox_id(), timestamp, plaintext);
+        let signature = alice_id.signing_key.sign(&transcript);
+
+        let inner = InnerPayload {
+            sender_identity_pub: alice_id.public_key_bytes(),
+            timestamp,
+            plaintext: plaintext.to_vec(),
+            signature: signature.to_bytes(),
+        };
+
+        let forwarded_envelope = encrypt_raw_inner(
+            &charlie_id.public_key_bytes(),
+            &charlie_prekey.public_key_bytes(),
+            &inner,
+        );
+        assert_eq!(
+            open_message(&charlie_id, &charlie_prekey, &forwarded_envelope),
+            Err(ProtocolError::InvalidSignature)
+        );
+
+        let mut forged_inner = inner;
+        forged_inner.signature[0] ^= 0x01;
+        let forged_envelope = encrypt_raw_inner(
+            &bob_id.public_key_bytes(),
+            &bob_prekey.public_key_bytes(),
+            &forged_inner,
+        );
+        assert_eq!(
+            open_message(&bob_id, &bob_prekey, &forged_envelope),
+            Err(ProtocolError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn padding_edge_cases() {
+        let padded_empty = pad_payload(b"").expect("padding empty slice should succeed");
+        assert_eq!(padded_empty.len(), PADDING_BLOCK_SIZE);
+        assert_eq!(unpad_payload(&padded_empty), Ok(b"".as_slice()));
+
+        let oversized = vec![0u8; MAX_PAYLOAD_SIZE + 1];
+        assert_eq!(pad_payload(&oversized), Err(ProtocolError::PayloadTooLarge));
+
+        assert_eq!(unpad_payload(&[0u8; 3]), Err(ProtocolError::InvalidPadding));
+        assert_eq!(
+            unpad_payload(&[0u8; 100]),
+            Err(ProtocolError::InvalidPadding)
+        );
+
+        let mut bad_length = vec![0u8; PADDING_BLOCK_SIZE];
+        bad_length[..4].copy_from_slice(&2000u32.to_be_bytes());
+        assert_eq!(
+            unpad_payload(&bad_length),
+            Err(ProtocolError::InvalidPadding)
+        );
+    }
+}
