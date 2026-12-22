@@ -17,6 +17,8 @@ use crate::packet::{
 const MAILBOX_DOMAIN: &[u8] = b"traceless-mailbox-v1";
 const SIGNATURE_DOMAIN: &[u8] = b"traceless-sig-v1";
 const KDF_INFO_PREFIX: &[u8] = b"traceless-envelope-v1";
+const AUTH_CHALLENGE_DOMAIN: &[u8] = b"traceless-auth-v1";
+const AUTH_TRANSCRIPT_LEN: usize = AUTH_CHALLENGE_DOMAIN.len() + 32;
 
 /// Long-term user identity backed by Ed25519.
 /// `SigningKey` implements `ZeroizeOnDrop` when the `zeroize` feature is enabled.
@@ -42,6 +44,10 @@ impl IdentityKeyPair {
 
     pub fn mailbox_id(&self) -> [u8; 32] {
         derive_mailbox_id(&self.public_key_bytes())
+    }
+    pub fn sign_auth_challenge(&self, challenge: &[u8; 32]) -> [u8; 64] {
+        let transcript = build_auth_transcript(challenge);
+        self.signing_key.sign(&transcript).to_bytes()
     }
 }
 
@@ -285,6 +291,32 @@ pub fn open_message(
         timestamp: inner.timestamp,
         plaintext: std::mem::take(&mut inner.plaintext),
     })
+}
+
+// Builds a domain-separated signing transcript on the stack to prevent
+// cross-protocol signature reuse between authentication and messaging.
+fn build_auth_transcript(challenge: &[u8; 32]) -> [u8; AUTH_TRANSCRIPT_LEN] {
+    let mut transcript = [0u8; AUTH_TRANSCRIPT_LEN];
+    transcript[..AUTH_CHALLENGE_DOMAIN.len()].copy_from_slice(AUTH_CHALLENGE_DOMAIN);
+    transcript[AUTH_CHALLENGE_DOMAIN.len()..].copy_from_slice(challenge);
+    transcript
+}
+
+// Verifies a relay authentication response against the claimed Ed25519 public key.
+// Uses strict verification to reject malleable signatures and small-order keys.
+pub fn verify_auth_challenge(
+    identity_pub: &[u8; 32],
+    challenge: &[u8; 32],
+    signature: &[u8; 64],
+) -> Result<(), ProtocolError> {
+    let verifying_key =
+        VerifyingKey::from_bytes(identity_pub).map_err(|_| ProtocolError::InvalidKey)?;
+    let sig = Signature::from_bytes(signature);
+    let transcript = build_auth_transcript(challenge);
+
+    verifying_key
+        .verify_strict(&transcript, &sig)
+        .map_err(|_| ProtocolError::InvalidSignature)
 }
 
 #[cfg(test)]

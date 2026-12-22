@@ -1,8 +1,7 @@
-use std::fmt;
-
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 use crate::packet::OuterEnvelope;
+use thiserror::Error;
 
 /// Maximum accepted wire frame size (128 KiB) to prevent OOM DoS attacks.
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
@@ -54,42 +53,18 @@ pub enum ServerFrame {
 }
 
 /// Errors produced while encoding or decoding wire frames.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum WireError {
+    #[error("wire frame too large: {actual} bytes (max {max})")]
     FrameTooLarge { actual: usize, max: usize },
-    Codec(bincode::Error),
+
+    #[error("wire codec error: {0}")]
+    Codec(#[from] bincode::Error),
 }
 
-impl fmt::Display for WireError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::FrameTooLarge { actual, max } => {
-                write!(f, "wire frame too large: {actual} bytes (max {max})")
-            }
-            Self::Codec(err) => write!(f, "wire codec error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for WireError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::FrameTooLarge { .. } => None,
-            Self::Codec(err) => Some(err),
-        }
-    }
-}
-
-impl From<bincode::Error> for WireError {
-    fn from(err: bincode::Error) -> Self {
-        Self::Codec(err)
-    }
-}
-
-/// Shared bincode configuration used by both client and relay server.
-///
-/// Using a single helper guarantees identical integer encoding, size limits,
-/// and strict trailing-byte rejection on both ends of the WebSocket.
+// Shared bincode configuration used by both client and relay server.
+// Using a single helper guarantees identical integer encoding, size limits,
+// and strict trailing-byte rejection on both ends of the WebSocket.
 fn codec() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
@@ -98,7 +73,9 @@ fn codec() -> impl Options {
 }
 
 fn encode_frame<T: Serialize>(frame: &T) -> Result<Vec<u8>, WireError> {
-    let encoded_len = codec().serialized_size(frame)?;
+    let encoded_len = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .serialized_size(frame)?;
     let encoded_len_usize = usize::try_from(encoded_len).unwrap_or(usize::MAX);
     if encoded_len_usize > MAX_FRAME_BYTES {
         return Err(WireError::FrameTooLarge {
