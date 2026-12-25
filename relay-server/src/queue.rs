@@ -58,13 +58,35 @@ impl OfflineQueue {
         envelope: OuterEnvelope,
         now: Instant,
     ) -> Result<bool, QueueError> {
-        // TODO:
-        // 1. Prune expired entries for this mailbox first (so expired items don't block new ones).
-        // 2. Check if `envelope_id` is already queued for this mailbox -> return `Ok(false)`.
-        // 3. Enforce `max_per_mailbox` (return `Err(QueueError::MailboxFull)`).
-        // 4. Enforce `max_total` (return `Err(QueueError::GlobalLimitReached)`).
-        // 5. Push `QueuedEnvelope { envelope_id, envelope, stored_at: now }`, increment `total_count`, return `Ok(true)`.
-        todo!()
+        self.purge_expired(now);
+
+        // Check existing mailbox before inserting a new entry to avoid leaking empty queues on error.
+        let current_mailbox_len = if let Some(mailbox_queue) = self.mailboxes.get(&mailbox_id) {
+            if mailbox_queue.iter().any(|e| e.envelope_id == envelope_id) {
+                return Ok(false);
+            }
+            mailbox_queue.len()
+        } else {
+            0
+        };
+
+        if current_mailbox_len >= self.config.max_per_mailbox {
+            return Err(QueueError::MailboxFull);
+        }
+        if self.total_count >= self.config.max_total {
+            return Err(QueueError::GlobalLimitReached);
+        }
+
+        self.mailboxes
+            .entry(mailbox_id)
+            .or_default()
+            .push_back(QueuedEnvelope {
+                envelope_id,
+                envelope,
+                stored_at: now,
+            });
+        self.total_count += 1;
+        Ok(true)
     }
 
     /// Returns all non-expired pending envelopes for a mailbox in FIFO order (without removing them).
@@ -73,29 +95,67 @@ impl OfflineQueue {
         mailbox_id: &MailboxId,
         now: Instant,
     ) -> Vec<(EnvelopeId, OuterEnvelope)> {
-        // TODO:
-        // 1. Prune expired entries for `mailbox_id`.
-        // 2. Clone `(item.envelope_id, item.envelope)` for remaining items and return them.
-        todo!()
+        let Some(mailbox_queue) = self.mailboxes.get_mut(mailbox_id) else {
+            return Vec::new();
+        };
+
+        let ttl = self.config.ttl;
+        let original_len = mailbox_queue.len();
+        mailbox_queue.retain(|e| now.saturating_duration_since(e.stored_at) < ttl);
+        self.total_count -= original_len - mailbox_queue.len();
+
+        let pending = mailbox_queue
+            .iter()
+            .map(|e| (e.envelope_id, e.envelope.clone()))
+            .collect();
+
+        if mailbox_queue.is_empty() {
+            self.mailboxes.remove(mailbox_id);
+        }
+
+        pending
     }
 
     /// Removes a specific envelope once the authenticated mailbox owner sends an `Ack`.
     /// Returns `true` if the envelope existed and was removed.
     pub fn ack(&mut self, mailbox_id: &MailboxId, envelope_id: &EnvelopeId) -> bool {
-        // TODO:
-        // 1. Find the queue for `mailbox_id`.
-        // 2. Find position of `envelope_id`, remove it, decrement `total_count`.
-        // 3. If the mailbox queue becomes empty, remove the key from `self.mailboxes` to prevent memory leaks.
-        todo!()
+        let Some(mailbox_queue) = self.mailboxes.get_mut(mailbox_id) else {
+            return false;
+        };
+
+        let removed = if let Some(i) = mailbox_queue
+            .iter()
+            .position(|e| e.envelope_id == *envelope_id)
+        {
+            mailbox_queue.remove(i);
+            self.total_count -= 1;
+            true
+        } else {
+            false
+        };
+
+        if mailbox_queue.is_empty() {
+            self.mailboxes.remove(mailbox_id);
+        }
+
+        removed
     }
 
     /// Removes all expired envelopes across every mailbox and frees empty mailbox entries.
     /// Returns the number of purged envelopes.
     pub fn purge_expired(&mut self, now: Instant) -> usize {
-        // TODO:
-        // Iterate over `self.mailboxes`, remove entries where `now.saturating_duration_since(e.stored_at) >= self.config.ttl`,
-        // update `self.total_count`, drop empty `VecDeque`s via `retain`, and return total removed count.
-        todo!()
+        let ttl = self.config.ttl;
+        let mut purged_count = 0;
+
+        self.mailboxes.retain(|_, mailbox_queue| {
+            let original_len = mailbox_queue.len();
+            mailbox_queue.retain(|e| now.saturating_duration_since(e.stored_at) < ttl);
+            purged_count += original_len - mailbox_queue.len();
+            !mailbox_queue.is_empty()
+        });
+
+        self.total_count -= purged_count;
+        purged_count
     }
 
     pub fn total_len(&self) -> usize {
