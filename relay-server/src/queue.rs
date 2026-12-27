@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use shared_protocol::packet::{OuterEnvelope, PROTOCOL_VERSION};
+use shared_protocol::packet::OuterEnvelope;
 use shared_protocol::wire::{EnvelopeId, MailboxId};
 
 #[derive(Debug, Clone, Copy)]
@@ -58,7 +58,23 @@ impl OfflineQueue {
         envelope: OuterEnvelope,
         now: Instant,
     ) -> Result<bool, QueueError> {
-        self.purge_expired(now);
+        let ttl = self.config.ttl;
+        let (expired_count, mailbox_is_empty) =
+            if let Some(mailbox_queue) = self.mailboxes.get_mut(&mailbox_id) {
+                let original_len = mailbox_queue.len();
+                mailbox_queue.retain(|e| now.saturating_duration_since(e.stored_at) < ttl);
+                (original_len - mailbox_queue.len(), mailbox_queue.is_empty())
+            } else {
+                (0, false)
+            };
+        self.total_count -= expired_count;
+        if mailbox_is_empty {
+            self.mailboxes.remove(&mailbox_id);
+        }
+
+        if self.total_count >= self.config.max_total {
+            self.purge_expired(now);
+        }
 
         // Check existing mailbox before inserting a new entry to avoid leaking empty queues on error.
         let current_mailbox_len = if let Some(mailbox_queue) = self.mailboxes.get(&mailbox_id) {
@@ -166,6 +182,7 @@ impl OfflineQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared_protocol::packet::PROTOCOL_VERSION;
 
     fn mailbox(id: u8) -> MailboxId {
         MailboxId::from([id; 32])
