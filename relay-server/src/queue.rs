@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use shared_protocol::packet::OuterEnvelope;
+use shared_protocol::packet::{OuterEnvelope, PROTOCOL_VERSION};
 use shared_protocol::wire::{EnvelopeId, MailboxId};
 
 #[derive(Debug, Clone, Copy)]
@@ -160,5 +160,257 @@ impl OfflineQueue {
 
     pub fn total_len(&self) -> usize {
         self.total_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mailbox(id: u8) -> MailboxId {
+        MailboxId::from([id; 32])
+    }
+
+    fn envelope_id(id: u8) -> EnvelopeId {
+        EnvelopeId::from([id; 32])
+    }
+
+    fn dummy_envelope() -> OuterEnvelope {
+        OuterEnvelope {
+            version: PROTOCOL_VERSION,
+            recipient_mailbox_id: [0u8; 32],
+            sender_ephemeral_public_key: [0u8; 32],
+            nonce: [0u8; 12],
+            ciphertext: Vec::new(),
+        }
+    }
+
+    fn test_config(max_per_mailbox: usize, max_total: usize, ttl_secs: u64) -> QueueConfig {
+        QueueConfig {
+            max_per_mailbox,
+            max_total,
+            ttl: Duration::from_secs(ttl_secs),
+        }
+    }
+
+    #[test]
+    fn enqueue_preserves_fifo_order_and_pending_is_non_destructive() {
+        let mut queue = OfflineQueue::new(test_config(10, 100, 60));
+        let now = Instant::now();
+        let m1 = mailbox(1);
+
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), now), Ok(true));
+        assert_eq!(queue.enqueue(m1, envelope_id(2), dummy_envelope(), now), Ok(true));
+        assert_eq!(queue.enqueue(m1, envelope_id(3), dummy_envelope(), now), Ok(true));
+        assert_eq!(queue.total_len(), 3);
+
+        // First read preserves FIFO order.
+        let first_read: Vec<EnvelopeId> = queue
+            .pending_for_mailbox(&m1, now)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(first_read, vec![envelope_id(1), envelope_id(2), envelope_id(3)]);
+
+        // Second read confirms items were not removed.
+        let second_read: Vec<EnvelopeId> = queue
+            .pending_for_mailbox(&m1, now)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(second_read, first_read);
+        assert_eq!(queue.total_len(), 3);
+    }
+
+    #[test]
+    fn enqueue_deduplicates_even_when_limits_are_reached() {
+        let mut queue = OfflineQueue::new(test_config(2, 2, 60));
+        let now = Instant::now();
+        let m1 = mailbox(1);
+
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), now), Ok(true));
+        // Duplicate while below limit.
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), now), Ok(false));
+        assert_eq!(queue.total_len(), 1);
+
+        // Fill the mailbox and global limit.
+        assert_eq!(queue.enqueue(m1, envelope_id(2), dummy_envelope(), now), Ok(true));
+        assert_eq!(queue.total_len(), 2);
+
+        // Duplicate check happens before capacity checks, so it must still return Ok(false).
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), now), Ok(false));
+        assert_eq!(queue.total_len(), 2);
+
+        // A genuinely new envelope hits the mailbox limit.
+        assert_eq!(
+            queue.enqueue(m1, envelope_id(3), dummy_envelope(), now),
+            Err(QueueError::MailboxFull)
+        );
+    }
+
+    #[test]
+    fn max_per_mailbox_enforced_and_zero_limit_does_not_leak_entry() {
+        let now = Instant::now();
+
+        // Standard per-mailbox limit still allows other mailboxes to enqueue.
+        let mut queue = OfflineQueue::new(test_config(2, 10, 60));
+        let m1 = mailbox(1);
+        let m2 = mailbox(2);
+
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), now), Ok(true));
+        assert_eq!(queue.enqueue(m1, envelope_id(2), dummy_envelope(), now), Ok(true));
+        assert_eq!(
+            queue.enqueue(m1, envelope_id(3), dummy_envelope(), now),
+            Err(QueueError::MailboxFull)
+        );
+        assert_eq!(queue.enqueue(m2, envelope_id(4), dummy_envelope(), now), Ok(true));
+        assert_eq!(queue.total_len(), 3);
+
+        // Zero per-mailbox limit must not insert an empty VecDeque into the map.
+        let mut zero_queue = OfflineQueue::new(test_config(0, 10, 60));
+        assert_eq!(
+            zero_queue.enqueue(m1, envelope_id(1), dummy_envelope(), now),
+            Err(QueueError::MailboxFull)
+        );
+        assert!(zero_queue.mailboxes.is_empty());
+        assert_eq!(zero_queue.total_len(), 0);
+    }
+
+    #[test]
+    fn max_total_enforced_without_leaking_empty_mailbox() {
+        let mut queue = OfflineQueue::new(test_config(5, 2, 60));
+        let now = Instant::now();
+        let m1 = mailbox(1);
+        let m2 = mailbox(2);
+
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), now), Ok(true));
+        assert_eq!(queue.enqueue(m1, envelope_id(2), dummy_envelope(), now), Ok(true));
+
+        // Enqueueing into a new mailbox fails with GlobalLimitReached and must not leak a map key.
+        assert_eq!(
+            queue.enqueue(m2, envelope_id(3), dummy_envelope(), now),
+            Err(QueueError::GlobalLimitReached)
+        );
+        assert!(!queue.mailboxes.contains_key(&m2));
+        assert_eq!(queue.mailboxes.len(), 1);
+        assert_eq!(queue.total_len(), 2);
+    }
+
+    #[test]
+    fn ack_removes_item_updates_count_and_drops_empty_mailbox() {
+        let mut queue = OfflineQueue::new(test_config(10, 100, 60));
+        let now = Instant::now();
+        let m1 = mailbox(1);
+        let unknown = mailbox(99);
+
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), now), Ok(true));
+        assert_eq!(queue.enqueue(m1, envelope_id(2), dummy_envelope(), now), Ok(true));
+
+        // Unknown mailbox or unknown envelope returns false.
+        assert!(!queue.ack(&unknown, &envelope_id(1)));
+        assert!(!queue.ack(&m1, &envelope_id(99)));
+        assert_eq!(queue.total_len(), 2);
+
+        // Ack first item: mailbox still exists with the second item.
+        assert!(queue.ack(&m1, &envelope_id(1)));
+        assert_eq!(queue.total_len(), 1);
+        assert!(queue.mailboxes.contains_key(&m1));
+
+        // Ack last item: mailbox entry must be removed from HashMap.
+        assert!(queue.ack(&m1, &envelope_id(2)));
+        assert_eq!(queue.total_len(), 0);
+        assert!(!queue.mailboxes.contains_key(&m1));
+        assert!(queue.mailboxes.is_empty());
+
+        // Repeated ack returns false.
+        assert!(!queue.ack(&m1, &envelope_id(2)));
+    }
+
+    #[test]
+    fn purge_expired_respects_ttl_boundary_updates_total_and_drops_empty_mailboxes() {
+        let mut queue = OfflineQueue::new(test_config(10, 100, 60));
+        let t0 = Instant::now();
+        let m1 = mailbox(1);
+        let m2 = mailbox(2);
+
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), t0), Ok(true));
+        assert_eq!(
+            queue.enqueue(m2, envelope_id(2), dummy_envelope(), t0 + Duration::from_secs(30)),
+            Ok(true)
+        );
+        assert_eq!(queue.total_len(), 2);
+
+        // Just before TTL (59s < 60s): nothing expires.
+        assert_eq!(queue.purge_expired(t0 + Duration::from_secs(59)), 0);
+        assert_eq!(queue.total_len(), 2);
+        assert_eq!(queue.mailboxes.len(), 2);
+
+        // Exact TTL boundary (60s >= 60s): m1 expires and its HashMap entry is removed.
+        assert_eq!(queue.purge_expired(t0 + Duration::from_secs(60)), 1);
+        assert_eq!(queue.total_len(), 1);
+        assert!(!queue.mailboxes.contains_key(&m1));
+        assert!(queue.mailboxes.contains_key(&m2));
+
+        // Remaining item in m2 expires at t0 + 90s.
+        assert_eq!(queue.purge_expired(t0 + Duration::from_secs(90)), 1);
+        assert_eq!(queue.total_len(), 0);
+        assert!(queue.mailboxes.is_empty());
+    }
+
+    #[test]
+    fn pending_for_mailbox_prunes_only_target_mailbox_and_cleans_up_when_empty() {
+        let mut queue = OfflineQueue::new(test_config(10, 100, 60));
+        let t0 = Instant::now();
+        let m1 = mailbox(1);
+        let m2 = mailbox(2);
+
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), t0), Ok(true));
+        assert_eq!(
+            queue.enqueue(m1, envelope_id(2), dummy_envelope(), t0 + Duration::from_secs(20)),
+            Ok(true)
+        );
+        assert_eq!(queue.enqueue(m2, envelope_id(3), dummy_envelope(), t0), Ok(true));
+        assert_eq!(queue.total_len(), 3);
+
+        // At t0 + 60s, envelope 1 in m1 expires; envelope 2 remains.
+        let pending_ids: Vec<EnvelopeId> = queue
+            .pending_for_mailbox(&m1, t0 + Duration::from_secs(60))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(pending_ids, vec![envelope_id(2)]);
+        // Only m1 was pruned, so total_len drops by 1 (m2's expired item is still untouched).
+        assert_eq!(queue.total_len(), 2);
+        assert!(queue.mailboxes.contains_key(&m1));
+
+        // At t0 + 80s, envelope 2 also expires and m1 is removed from the HashMap.
+        assert!(queue.pending_for_mailbox(&m1, t0 + Duration::from_secs(80)).is_empty());
+        assert_eq!(queue.total_len(), 1);
+        assert!(!queue.mailboxes.contains_key(&m1));
+    }
+
+    #[test]
+    fn enqueue_purges_expired_entries_before_enforcing_limits() {
+        let mut queue = OfflineQueue::new(test_config(1, 1, 60));
+        let t0 = Instant::now();
+        let m1 = mailbox(1);
+        let m2 = mailbox(2);
+
+        assert_eq!(queue.enqueue(m1, envelope_id(1), dummy_envelope(), t0), Ok(true));
+
+        // Still within TTL: global limit blocks m2.
+        assert_eq!(
+            queue.enqueue(m2, envelope_id(2), dummy_envelope(), t0 + Duration::from_secs(30)),
+            Err(QueueError::GlobalLimitReached)
+        );
+
+        // Once m1's item expires, enqueueing into m2 succeeds and total_count stays accurate.
+        assert_eq!(
+            queue.enqueue(m2, envelope_id(2), dummy_envelope(), t0 + Duration::from_secs(60)),
+            Ok(true)
+        );
+        assert_eq!(queue.total_len(), 1);
+        assert!(!queue.mailboxes.contains_key(&m1));
+        assert!(queue.mailboxes.contains_key(&m2));
     }
 }
